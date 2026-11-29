@@ -1,0 +1,237 @@
+#!/bin/sh
+# falcon — manage a self-hosted Falcon Builder.
+#
+#   falcon status              what's running, which release, the URL
+#   falcon logs [service…]     follow the logs (web, worker, migrate, caddy, …)
+#   falcon start | stop | restart
+#   falcon upgrade [version]   move to the newest release (or v1.2.3 / latest)
+#   falcon backup [file]       database + stored files + .env in one archive
+#   falcon restore <file>      put a backup back (asks first)
+#   falcon config              open .env in $EDITOR, then apply the changes
+#   falcon uninstall           stop and remove the containers (keeps your data)
+#   falcon help
+#
+# Works from anywhere: install.sh puts a `falcon` command on PATH that points
+# at this directory. Otherwise run ./falcon from here.
+set -eu
+
+HOME_DIR="${FALCON_HOME:-$(cd "$(dirname "$0")" && pwd)}"
+cd "$HOME_DIR"
+
+if [ -t 1 ]; then
+  B="$(printf '\033[1m')"; G="$(printf '\033[32m')"; Y="$(printf '\033[33m')"; R="$(printf '\033[31m')"; N="$(printf '\033[0m')"
+else
+  B=""; G=""; Y=""; R=""; N=""
+fi
+say()  { printf '%s\n' "$*"; }
+ok()   { printf '%s✓%s %s\n' "$G" "$N" "$*"; }
+warn() { printf '%s!%s %s\n' "$Y" "$N" "$*" >&2; }
+die()  { printf '%s✗ %s%s\n' "$R" "$*" "$N" >&2; exit 1; }
+
+get_env() { grep -E "^$1=" .env 2>/dev/null | head -n 1 | cut -d= -f2- | sed -e "s/^[\"']//" -e "s/[\"']\$//"; }
+compose() { docker compose "$@"; }
+
+need_install() {
+  [ -f docker-compose.yml ] || die "$HOME_DIR isn't a Falcon Builder install (no docker-compose.yml)."
+  [ -f .env ] || die "No .env in $HOME_DIR — run ./setup.sh first."
+  docker info >/dev/null 2>&1 || die "Docker isn't running (or you can't reach it). Start it and try again."
+}
+
+confirm() { # PROMPT WORD — the user must type WORD
+  [ -n "${FALCON_YES:-}" ] && return 0
+  (: < /dev/tty) 2>/dev/null || die "Run this in a terminal, or set FALCON_YES=1 to skip the question."
+  printf '%s' "$1" > /dev/tty
+  IFS= read -r _a < /dev/tty || _a=""
+  [ "$_a" = "$2" ] || die "Cancelled."
+}
+
+storage_on() { case ",$(get_env COMPOSE_PROFILES)," in *,storage,*) return 0 ;; *) return 1 ;; esac; }
+
+cmd_status() {
+  need_install
+  say "${B}Falcon Builder${N}  $(get_env APP_URL)"
+  say "Install:  $HOME_DIR"
+  say "Release:  $(get_env FALCON_VERSION)  (running: $(compose images 2>/dev/null | awk '/falcon-builder-web/ {print $3; exit}'))"
+  say
+  compose ps --format 'table {{.Service}}\t{{.Status}}'
+}
+
+cmd_logs() { need_install; compose logs -f --tail 200 "$@"; }
+cmd_start() { need_install; compose up -d --wait --wait-timeout 600 && ok "Running at $(get_env APP_URL)"; }
+cmd_stop() { need_install; compose stop && ok "Stopped (data kept). Start again with: falcon start"; }
+cmd_restart() { need_install; compose up -d --force-recreate --wait --wait-timeout 600 && ok "Restarted"; }
+cmd_upgrade() {
+  need_install
+  if [ -d .git ]; then
+    # upgrade.sh pulls the repository itself. exec so this script isn't still
+    # being read while the pull replaces it.
+    exec sh ./upgrade.sh "$@"
+  fi
+  # Installed without git: fetch the newest stack files over this copy,
+  # keeping .env and backups, then let upgrade.sh do the rest.
+  say "Downloading the newest stack files…"
+  work="$(mktemp -d)"
+  url="https://codeload.github.com/NeoSky-AI/falcon-builder-self-hosted/tar.gz/refs/heads/main"
+  if command -v curl >/dev/null 2>&1; then curl -fsSL "$url"; else wget -qO- "$url"; fi \
+    | tar xzf - --strip-components=1 -C "$work" || { rm -rf "$work"; die "Download failed."; }
+  rm -f "$work/.env" "$work/.env.bak"; rm -rf "$work/backups"
+  (cd "$work" && tar cf - .) | tar xf - -C "$HOME_DIR"
+  rm -rf "$work"
+  exec sh ./upgrade.sh --no-pull "$@"
+}
+
+cmd_config() {
+  need_install
+  editor="${VISUAL:-${EDITOR:-}}"
+  if [ -z "$editor" ]; then
+    for e in nano vim vi; do command -v "$e" >/dev/null 2>&1 && { editor="$e"; break; }; done
+  fi
+  [ -n "$editor" ] || die "No editor found. Edit $HOME_DIR/.env by hand, then run: falcon restart"
+  before="$(cksum < .env)"
+  $editor .env
+  if [ "$(cksum < .env)" = "$before" ]; then say "No changes."; return 0; fi
+  say "Applying the changes…"
+  cmd_restart
+}
+
+cmd_backup() {
+  need_install
+  ts="$(date -u +%Y%m%dT%H%M%SZ)"
+  out="${1:-backups/falcon-backup-$ts.tar.gz}"
+  mkdir -p "$(dirname "$out")"
+  case "$out" in /*) ;; *) out="$HOME_DIR/$out" ;; esac
+  work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT INT TERM
+  umask 077
+
+  say "Backing up to $out"
+  compose up -d --wait postgres >/dev/null 2>&1 || die "The database isn't running."
+  compose exec -T postgres pg_dump -U falcon -d falcon -Fc > "$work/database.dump" \
+    || die "Database backup failed."
+  ok "Database ($(du -h "$work/database.dump" | cut -f1))"
+
+  if storage_on && [ -n "$(compose ps -a -q storage 2>/dev/null)" ]; then
+    # Stop storage briefly so the copy is consistent; uploads pause meanwhile.
+    cid="$(compose ps -a -q storage)"
+    compose stop storage >/dev/null
+    if docker run --rm --volumes-from "$cid" alpine:3.20 tar czf - -C /data . > "$work/storage.tar.gz"; then
+      compose start storage >/dev/null
+      ok "Stored files ($(du -h "$work/storage.tar.gz" | cut -f1))"
+    else
+      compose start storage >/dev/null
+      die "Copying stored files failed."
+    fi
+  else
+    say "  (bundled storage is off — back up your own bucket separately)"
+  fi
+
+  cp .env "$work/env"
+  printf 'created=%s\nversion=%s\napp_url=%s\n' "$ts" "$(get_env FALCON_VERSION)" "$(get_env APP_URL)" > "$work/manifest"
+  tar czf "$out" -C "$work" .
+  chmod 600 "$out"
+  ok "Backup written: $out"
+  warn "It contains .env (secrets and the credential encryption key). Store it somewhere safe."
+}
+
+cmd_restore() {
+  [ $# -ge 1 ] || die "Usage: falcon restore <backup.tar.gz> [--keep-env]"
+  file="$1"; shift
+  keep_env=""
+  for a in "$@"; do case "$a" in --keep-env) keep_env=1 ;; *) die "Unknown option: $a" ;; esac; done
+  case "$file" in /*) ;; *) file="$(pwd)/$file" ;; esac
+  [ -f "$file" ] || die "No such file: $file"
+  need_install
+
+  work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT INT TERM
+  tar xzf "$file" -C "$work" || die "Not a readable backup: $file"
+  [ -f "$work/database.dump" ] || die "Not a Falcon Builder backup (no database.dump): $file"
+  say "Backup from $(grep '^created=' "$work/manifest" 2>/dev/null | cut -d= -f2) ($(grep '^app_url=' "$work/manifest" 2>/dev/null | cut -d= -f2))"
+  warn "This REPLACES the database$( [ -f "$work/storage.tar.gz" ] && printf ' and stored files' ) of $HOME_DIR with the backup."
+  confirm "Type restore to continue: " restore
+
+  umask 077
+  if [ -f "$work/env" ] && [ -z "$keep_env" ]; then
+    cp .env ".env.before-restore"
+    cp "$work/env" .env
+    chmod 600 .env
+    ok "Restored .env (previous one saved as .env.before-restore) — check APP_URL if this is a new server"
+  else
+    warn "Keeping the current .env. If its CREDENTIAL_ENCRYPTION_KEY differs from the backup's, stored credentials won't decrypt."
+  fi
+
+  say "Stopping the app…"
+  compose stop web worker scheduler >/dev/null 2>&1 || true
+  compose up -d --wait postgres >/dev/null
+
+  # The database user's password lives in the database volume; make it match
+  # the (possibly restored) .env so the app can connect.
+  pw="$(get_env POSTGRES_PASSWORD)"
+  case "$pw" in *"'"*) die "POSTGRES_PASSWORD can't contain a single quote." ;; esac
+  compose exec -T postgres psql -q -U falcon -d postgres -c "ALTER USER falcon PASSWORD '$pw'" >/dev/null
+
+  compose exec -T postgres sh -c 'dropdb -U falcon --if-exists falcon && createdb -U falcon falcon' \
+    || die "Couldn't recreate the database (is something still connected?)."
+  compose exec -T postgres pg_restore -U falcon -d falcon --no-owner < "$work/database.dump" \
+    || die "Database restore failed."
+  ok "Database restored"
+
+  if [ -f "$work/storage.tar.gz" ]; then
+    if storage_on; then
+      compose up -d --no-start storage >/dev/null 2>&1 || compose create storage >/dev/null
+      compose stop storage >/dev/null 2>&1 || true
+      cid="$(compose ps -a -q storage)"
+      docker run --rm -i --volumes-from "$cid" alpine:3.20 sh -c 'find /data -mindepth 1 -delete && tar xzf - -C /data' < "$work/storage.tar.gz" \
+        || die "Restoring stored files failed."
+      ok "Stored files restored"
+    else
+      warn "The backup has stored files but bundled storage is off here; they were not restored."
+    fi
+  fi
+
+  say "Starting…"
+  compose up -d --wait --wait-timeout 600
+  ok "Restore complete: $(get_env APP_URL)"
+}
+
+cmd_uninstall() {
+  need_install
+  warn "This stops and removes the Falcon Builder containers. Your data (database, files) and $HOME_DIR are kept."
+  confirm "Type uninstall to continue: " uninstall
+  compose down
+  on_path="$(command -v falcon 2>/dev/null || true)"
+  for d in /usr/local/bin "${HOME:-}/.local/bin" "$(dirname "${on_path:-/nonexistent/x}")"; do
+    if [ -f "$d/falcon" ] && grep -q "FALCON_HOME=\"$HOME_DIR\"" "$d/falcon" 2>/dev/null; then rm -f "$d/falcon" && ok "Removed $d/falcon"; fi
+  done
+  say "To delete the data too: cd $HOME_DIR && docker compose down -v, then remove $HOME_DIR."
+}
+
+usage() {
+  cat <<'EOF'
+falcon — manage a self-hosted Falcon Builder
+
+  falcon status              what's running, which release, the URL
+  falcon logs [service…]     follow the logs (web, worker, migrate, caddy, …)
+  falcon start | stop | restart
+  falcon upgrade [version]   move to the newest release (or v1.2.3 / latest)
+  falcon backup [file]       database + stored files + .env in one archive
+  falcon restore <file>      put a backup back (asks first; --keep-env keeps this .env)
+  falcon config              edit .env, then apply the changes
+  falcon uninstall           stop and remove the containers (keeps your data)
+EOF
+}
+
+command="${1:-help}"
+[ $# -gt 0 ] && shift
+case "$command" in
+  status) cmd_status ;;
+  logs) cmd_logs "$@" ;;
+  start|up) cmd_start ;;
+  stop) cmd_stop ;;
+  restart) cmd_restart ;;
+  upgrade|update) cmd_upgrade "$@" ;;
+  backup) cmd_backup "$@" ;;
+  restore) cmd_restore "$@" ;;
+  config|edit) cmd_config ;;
+  uninstall) cmd_uninstall ;;
+  help|-h|--help) usage ;;
+  *) usage >&2; exit 1 ;;
+esac

@@ -3,3 +3,5 @@
 !.env.example
 *.bak
 __pycache__/
+backups/
+.install.log
