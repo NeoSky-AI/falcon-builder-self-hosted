@@ -42,3 +42,50 @@ jobs:
       - name: Tear down
         if: always()
         run: docker compose -f docker-compose.yml -f compose.ci.yml down -v
+
+  # The one-command install (install.sh piped into sh, as users run it) and
+  # the falcon CLI: status, a backup, a destructive change, a restore.
+  install:
+    name: One-command install + falcon CLI
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      FALCON_DIR: ${{ runner.temp }}/falcon
+      BIN: ${{ runner.temp }}/bin
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install (piped into sh, non-interactive)
+        # FALCON_SOURCE installs this checkout instead of cloning main, so a
+        # pull request tests its own scripts.
+        run: cat install.sh | FALCON_SOURCE="$GITHUB_WORKSPACE" sh -s -- --yes --dir "$FALCON_DIR" --bin-dir "$BIN"
+
+      - name: CLI and backup/restore round trip
+        run: |
+          export PATH="$BIN:$PATH"
+          falcon status
+          curl -fsS -o /dev/null http://localhost:3000/api/auth-community/ok
+          curl -fsS -o /dev/null -H 'content-type: application/json' \
+            -d '{"email":"ada@example.com","password":"correct-horse-battery","name":"Ada"}' \
+            http://localhost:3000/api/auth/signup
+          FALCON_YES=1 falcon backup "$RUNNER_TEMP/backup.tar.gz"
+          tar tzf "$RUNNER_TEMP/backup.tar.gz" | grep -q database.dump
+          (cd "$FALCON_DIR" && docker compose exec -T postgres psql -U falcon -d falcon -c 'delete from users')
+          FALCON_YES=1 falcon restore "$RUNNER_TEMP/backup.tar.gz"
+          code=$(curl -s -o /dev/null -w '%{http_code}' -H 'content-type: application/json' \
+            -d '{"email":"ada@example.com","password":"correct-horse-battery"}' http://localhost:3000/api/auth/login)
+          echo "login after restore: $code"; [ "$code" = 200 ]
+
+      - name: Re-running the installer changes nothing
+        run: |
+          before=$(cksum < "$FALCON_DIR/.env")
+          FALCON_SOURCE="$GITHUB_WORKSPACE" sh install.sh --yes --dir "$FALCON_DIR" --bin-dir "$BIN" | grep -q 'already installed'
+          [ "$(cksum < "$FALCON_DIR/.env")" = "$before" ]
+
+      - name: Logs on failure
+        if: failure()
+        run: cd "$FALCON_DIR" && docker compose logs --no-color --tail 200 migrate web worker caddy scheduler storage
+
+      - name: Tear down
+        if: always()
+        run: cd "$FALCON_DIR" 2>/dev/null && docker compose down -v || true
