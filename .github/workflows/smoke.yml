@@ -49,16 +49,20 @@ jobs:
     name: One-command install + falcon CLI
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env:
-      FALCON_DIR: ${{ runner.temp }}/falcon
-      BIN: ${{ runner.temp }}/bin
     steps:
       - uses: actions/checkout@v4
+
+      - name: Paths
+        # The runner context isn't available in job-level env, so set them here.
+        run: |
+          echo "FALCON_DIR=$RUNNER_TEMP/falcon" >> "$GITHUB_ENV"
+          echo "BIN=$RUNNER_TEMP/bin" >> "$GITHUB_ENV"
 
       - name: Install (piped into sh, non-interactive)
         # FALCON_SOURCE installs this checkout instead of cloning main, so a
         # pull request tests its own scripts.
-        run: cat install.sh | FALCON_SOURCE="$GITHUB_WORKSPACE" sh -s -- --yes --dir "$FALCON_DIR" --bin-dir "$BIN"
+        # The script arrives on stdin, as with curl | sh.
+        run: FALCON_SOURCE="$GITHUB_WORKSPACE" sh -s -- --yes --dir "$FALCON_DIR" --bin-dir "$BIN" < install.sh
 
       - name: CLI and backup/restore round trip
         run: |
@@ -69,7 +73,7 @@ jobs:
             -d '{"email":"ada@example.com","password":"correct-horse-battery","name":"Ada"}' \
             http://localhost:3000/api/auth/signup
           FALCON_YES=1 falcon backup "$RUNNER_TEMP/backup.tar.gz"
-          tar tzf "$RUNNER_TEMP/backup.tar.gz" | grep -q database.dump
+          contents=$(tar tzf "$RUNNER_TEMP/backup.tar.gz"); grep -q database.dump <<<"$contents"
           (cd "$FALCON_DIR" && docker compose exec -T postgres psql -U falcon -d falcon -c 'delete from users')
           FALCON_YES=1 falcon restore "$RUNNER_TEMP/backup.tar.gz"
           code=$(curl -s -o /dev/null -w '%{http_code}' -H 'content-type: application/json' \
@@ -79,7 +83,8 @@ jobs:
       - name: Re-running the installer changes nothing
         run: |
           before=$(cksum < "$FALCON_DIR/.env")
-          FALCON_SOURCE="$GITHUB_WORKSPACE" sh install.sh --yes --dir "$FALCON_DIR" --bin-dir "$BIN" | grep -q 'already installed'
+          out=$(FALCON_SOURCE="$GITHUB_WORKSPACE" sh install.sh --yes --dir "$FALCON_DIR" --bin-dir "$BIN")
+          echo "$out"; grep -q 'already installed' <<<"$out"
           [ "$(cksum < "$FALCON_DIR/.env")" = "$before" ]
 
       - name: Logs on failure
@@ -88,4 +93,8 @@ jobs:
 
       - name: Tear down
         if: always()
-        run: cd "$FALCON_DIR" 2>/dev/null && docker compose down -v || true
+        run: |
+          if [ -d "$FALCON_DIR" ]; then
+            cd "$FALCON_DIR"
+            docker compose down -v || true
+          fi
